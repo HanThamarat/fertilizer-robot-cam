@@ -5,8 +5,7 @@
 
 // =====================================================
 // ESP32-CAM RHYX M21-45 / GC2145
-// Image format: RGB565 -> BMP (row-by-row)
-// No PSRAM required
+// JPEG capture and multipart MJPEG streaming
 // =====================================================
 
 // CAMERA PINS
@@ -40,52 +39,8 @@ WebServer server(80);
 
 bool cameraReady = false;
 
-// CAMERA SETTINGS
-// RGB565 = 2 bytes per pixel, the whole frame must fit in one RAM block.
-//
-// With PSRAM (4 MB):
-//   FRAMESIZE_QVGA   320x240   ~150 KB
-//   FRAMESIZE_VGA    640x480   ~600 KB
-//   FRAMESIZE_SVGA   800x600   ~940 KB
-//   FRAMESIZE_XGA   1024x768   ~1.5 MB  (very slow over Wi-Fi as BMP)
-//
-// Without PSRAM (internal RAM only, ~100 KB max block):
-//   FRAMESIZE_QQVGA  160x120   ~38 KB
-//   FRAMESIZE_HQVGA  240x176   ~83 KB   <- the largest that usually fits
-#define FRAME_SIZE_WITH_PSRAM     FRAMESIZE_VGA
-#define FRAME_SIZE_WITHOUT_PSRAM  FRAMESIZE_HQVGA
-
-// =====================================================
-// BMP HELPERS
-// =====================================================
-
-void writeLE16(uint8_t* buffer, uint16_t value) {
-    buffer[0] = value & 0xFF;
-    buffer[1] = (value >> 8) & 0xFF;
-}
-
-void writeLE32(uint8_t* buffer, uint32_t value) {
-    buffer[0] = value & 0xFF;
-    buffer[1] = (value >> 8) & 0xFF;
-    buffer[2] = (value >> 16) & 0xFF;
-    buffer[3] = (value >> 24) & 0xFF;
-}
-
-// Convert one RGB565 pixel into BMP BGR888
-void rgb565ToBGR(uint16_t pixel, uint8_t* output) {
-
-    uint8_t red   = (pixel >> 11) & 0x1F;
-    uint8_t green = (pixel >> 5) & 0x3F;
-    uint8_t blue  = pixel & 0x1F;
-
-    red   = (red << 3) | (red >> 2);
-    green = (green << 2) | (green >> 4);
-    blue  = (blue << 3) | (blue >> 2);
-
-    output[0] = blue;
-    output[1] = green;
-    output[2] = red;
-}
+#define FRAME_SIZE_WITH_PSRAM     FRAMESIZE_SVGA
+#define FRAME_SIZE_WITHOUT_PSRAM  FRAMESIZE_VGA
 
 // =====================================================
 // CAMERA INITIALIZATION
@@ -120,14 +75,10 @@ bool initCamera() {
     config.pin_pwdn = PWDN_GPIO_NUM;
     config.pin_reset = RESET_GPIO_NUM;
 
-    config.xclk_freq_hz = 10000000;
-
-    // Capture RGB565 directly
-    config.pixel_format = PIXFORMAT_RGB565;
-
-    config.jpeg_quality = 12;
-
-    config.fb_count = 1;
+    config.xclk_freq_hz = 20000000;
+    config.pixel_format = PIXFORMAT_JPEG;
+    config.jpeg_quality = 8;
+    config.fb_count = psramFound() ? 2 : 1;
     config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
 
     // Pick resolution and buffer location based on PSRAM
@@ -144,8 +95,8 @@ bool initCamera() {
     Serial.printf("[MEMORY] PSRAM: %s\n",
                   psramFound() ? "YES" : "NO");
 
-    Serial.printf("[MEMORY] Free heap: %u\n",
-                  ESP.getFreeHeap());
+    Serial.printf("[MEMORY] Free heap: %lu\n",
+                  (unsigned long)ESP.getFreeHeap());
 
     esp_err_t error = esp_camera_init(&config);
 
@@ -179,157 +130,91 @@ bool initCamera() {
         Serial.println("[WARNING] Unexpected sensor PID");
     }
 
+    sensor->set_whitebal(sensor, 1);
+    sensor->set_awb_gain(sensor, 1);
+    sensor->set_exposure_ctrl(sensor, 1);
+    sensor->set_gain_ctrl(sensor, 1);
+    sensor->set_aec2(sensor, 1);
+    sensor->set_ae_level(sensor, 1);
+    sensor->set_brightness(sensor, 1);
+    sensor->set_contrast(sensor, 1);
+    sensor->set_saturation(sensor, 0);
+    sensor->set_sharpness(sensor, 2);
+    sensor->set_denoise(sensor, 1);
+    sensor->set_lenc(sensor, 1);
+    sensor->set_wpc(sensor, 1);
+    sensor->set_bpc(sensor, 0);
+    sensor->set_gainceiling(sensor, GAINCEILING_16X);
+
     Serial.println("[CAMERA] Initialized successfully!");
 
     return true;
 }
 
 // =====================================================
-// CAPTURE AND STREAM BMP
+// JPEG CAPTURE AND MJPEG STREAM
 // =====================================================
 
 void handleCapture() {
-
     if (!cameraReady) {
         server.send(503, "text/plain", "Camera unavailable");
         return;
     }
 
-    Serial.println("\n[IMAGE] Capturing...");
-
     camera_fb_t* fb = esp_camera_fb_get();
-
     if (fb == nullptr) {
-
-        Serial.println("[ERROR] Camera capture failed!");
-
         server.send(500, "text/plain", "Capture failed");
-
         return;
     }
 
-    Serial.printf(
-        "[IMAGE] Captured %dx%d, %u bytes\n",
-        fb->width,
-        fb->height,
-        (unsigned int)fb->len
-    );
-
-    // Validate image format
-    if (fb->format != PIXFORMAT_RGB565) {
-
-        Serial.println("[ERROR] Unexpected pixel format!");
-
+    if (fb->format != PIXFORMAT_JPEG) {
         esp_camera_fb_return(fb);
-
-        server.send(500, "text/plain", "Invalid pixel format");
-
+        server.send(500, "text/plain", "JPEG unavailable");
         return;
     }
 
-    const uint32_t width = fb->width;
-    const uint32_t height = fb->height;
-
-    const uint32_t rowSize = ((width * 3 + 3) / 4) * 4;
-    const uint32_t imageSize = rowSize * height;
-    const uint32_t fileSize = 54 + imageSize;
-
-    // BMP header
-    uint8_t header[54] = {0};
-
-    header[0] = 'B';
-    header[1] = 'M';
-
-    writeLE32(&header[2], fileSize);
-    writeLE32(&header[10], 54);
-
-    writeLE32(&header[14], 40);
-
-    writeLE32(&header[18], width);
-    writeLE32(&header[22], height);
-
-    writeLE16(&header[26], 1);
-    writeLE16(&header[28], 24);
-
-    writeLE32(&header[34], imageSize);
-
-    writeLE32(&header[38], 2835);
-    writeLE32(&header[42], 2835);
-
-    Serial.printf(
-        "[IMAGE] BMP size: %u bytes\n",
-        (unsigned int)fileSize
-    );
-
-    // Only one row buffer is required (sized for the actual frame width).
-    uint8_t* rowBuffer = (uint8_t*)malloc(rowSize);
-
-    if (rowBuffer == nullptr) {
-
-        Serial.println("[ERROR] Row buffer allocation failed!");
-
-        esp_camera_fb_return(fb);
-
-        server.send(500, "text/plain", "Out of memory");
-
-        return;
-    }
-
-    memset(rowBuffer, 0, rowSize);
-
-    // Set HTTP headers
-    server.sendHeader("Cache-Control", "no-store");
+    server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     server.sendHeader("Pragma", "no-cache");
+    server.sendHeader("Content-Disposition", "inline");
+    server.setContentLength(fb->len);
+    server.send(200, "image/jpeg", "");
+    server.sendContent((const char*)fb->buf, fb->len);
+    esp_camera_fb_return(fb);
+}
 
-    server.setContentLength(fileSize);
+void handleStream() {
+    if (!cameraReady) {
+        server.send(503, "text/plain", "Camera unavailable");
+        return;
+    }
 
-    server.send(200, "image/bmp", "");
+    WiFiClient client = server.client();
+    client.println("HTTP/1.1 200 OK");
+    client.println("Content-Type: multipart/x-mixed-replace; boundary=frame");
+    client.println("Cache-Control: no-cache, no-store, must-revalidate");
+    client.println("Pragma: no-cache");
+    client.println("Connection: close");
+    client.println();
 
-    // Send BMP header
-    server.sendContent(
-        (const char*)header,
-        sizeof(header)
-    );
-
-    // BMP stores rows bottom-up
-    for (int y = height - 1; y >= 0; y--) {
-
-        const uint8_t* source =
-            fb->buf + (y * width * 2);
-
-        for (uint32_t x = 0; x < width; x++) {
-
-            uint16_t pixel =
-                source[x * 2] |
-                ((uint16_t)source[x * 2 + 1] << 8);
-
-            rgb565ToBGR(
-                pixel,
-                &rowBuffer[x * 3]
-            );
+    while (client.connected()) {
+        camera_fb_t* fb = esp_camera_fb_get();
+        if (fb == nullptr) {
+            delay(10);
+            continue;
         }
 
-        // Send one row at a time
-        server.sendContent(
-            (const char*)rowBuffer,
-            rowSize
-        );
+        if (fb->format == PIXFORMAT_JPEG) {
+            client.print("--frame\r\n");
+            client.print("Content-Type: image/jpeg\r\n");
+            client.printf("Content-Length: %u\r\n\r\n", (unsigned int)fb->len);
+            client.write(fb->buf, fb->len);
+            client.print("\r\n");
+        }
 
-        // Yield to the ESP32 scheduler
+        esp_camera_fb_return(fb);
+        client.flush();
         yield();
     }
-
-    free(rowBuffer);
-
-    // Return frame buffer
-    esp_camera_fb_return(fb);
-
-    Serial.println("[HTTP] BMP image delivered!");
-
-    Serial.printf(
-        "[MEMORY] Free heap: %u\n",
-        ESP.getFreeHeap()
-    );
 }
 
 // =====================================================
@@ -341,30 +226,15 @@ void handleRoot() {
     static const char webpage[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;background:#111;overflow:hidden}
+#camera{display:block;width:100vw;height:100vh;object-fit:contain;background:#111}
+</style>
+</head>
 <body>
-<img id="camera">
-<script>
-const camera = document.getElementById("camera");
-let busy = false;
-
-async function capture() {
-    if (busy) return;
-    busy = true;
-    try {
-        const response = await fetch("/capture?t=" + Date.now(), { cache: "no-store" });
-        if (response.ok) {
-            const blob = await response.blob();
-            const old = camera.src;
-            camera.src = URL.createObjectURL(blob);
-            if (old) URL.revokeObjectURL(old);
-        }
-    } catch (e) {}
-    busy = false;
-}
-
-capture();
-setInterval(capture, 1500);
-</script>
+<img id="camera" src="/stream" alt="Live camera">
 </body>
 </html>
 )rawliteral";
@@ -468,8 +338,8 @@ void setup() {
     Serial.println("==============================");
 
     Serial.printf(
-        "[MEMORY] Free heap: %u\n",
-        ESP.getFreeHeap()
+        "[MEMORY] Free heap: %lu\n",
+        (unsigned long)ESP.getFreeHeap()
     );
 
     Serial.printf(
@@ -499,6 +369,8 @@ void setup() {
     server.on("/", HTTP_GET, handleRoot);
 
     server.on("/capture", HTTP_GET, handleCapture);
+
+    server.on("/stream", HTTP_GET, handleStream);
 
     server.on("/status", HTTP_GET, handleStatus);
 
@@ -531,6 +403,18 @@ void setup() {
 void loop() {
 
     server.handleClient();
+
+    static unsigned long lastStatusMs = 0;
+    const unsigned long now = millis();
+    if (now - lastStatusMs >= 5000) {
+        lastStatusMs = now;
+        Serial.printf(
+            "[STATUS] Camera: %s | Wi-Fi: %s | Free heap: %lu\n",
+            cameraReady ? "ready" : "unavailable",
+            WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString().c_str() : "disconnected",
+            (unsigned long)ESP.getFreeHeap()
+        );
+    }
 
     delay(2);
 
