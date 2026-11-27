@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include "esp_camera.h"
+#include "img_converters.h"
 
 // =====================================================
 // ESP32-CAM RHYX M21-45 / GC2145
@@ -30,17 +31,25 @@
 
 #define FLASH_LED_GPIO     4
 
-// WIFI
-const char* WIFI_SSID = "Han";
+// WIFI (master board access point)
+const char* WIFI_SSID = "robot-master";
 const char* WIFI_PASSWORD = "12345678";
+
+// Fixed IP on the master AP so the master relay always finds the camera
+IPAddress CAM_IP(192, 168, 4, 2);
+IPAddress CAM_GATEWAY(192, 168, 4, 1);
+IPAddress CAM_SUBNET(255, 255, 255, 0);
 
 // SERVER
 WebServer server(80);
 
 bool cameraReady = false;
 
-#define FRAME_SIZE_WITH_PSRAM     FRAMESIZE_SVGA
-#define FRAME_SIZE_WITHOUT_PSRAM  FRAMESIZE_VGA
+#define FRAME_SIZE_WITH_PSRAM     FRAMESIZE_QVGA
+#define FRAME_SIZE_WITHOUT_PSRAM  FRAMESIZE_QVGA
+
+// GC2145 has no hardware JPEG: capture RGB565 and convert each frame in software
+#define JPEG_QUALITY 60
 
 // =====================================================
 // CAMERA INITIALIZATION
@@ -76,10 +85,10 @@ bool initCamera() {
     config.pin_reset = RESET_GPIO_NUM;
 
     config.xclk_freq_hz = 20000000;
-    config.pixel_format = PIXFORMAT_JPEG;
-    config.jpeg_quality = 8;
+    config.pixel_format = PIXFORMAT_RGB565;
+    config.jpeg_quality = 12;
     config.fb_count = psramFound() ? 2 : 1;
-    config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+    config.grab_mode = CAMERA_GRAB_LATEST;
 
     // Pick resolution and buffer location based on PSRAM
     if (psramFound()) {
@@ -167,19 +176,23 @@ void handleCapture() {
         return;
     }
 
-    if (fb->format != PIXFORMAT_JPEG) {
-        esp_camera_fb_return(fb);
-        server.send(500, "text/plain", "JPEG unavailable");
+    uint8_t* jpgBuf = nullptr;
+    size_t jpgLen = 0;
+    bool converted = frame2jpg(fb, JPEG_QUALITY, &jpgBuf, &jpgLen);
+    esp_camera_fb_return(fb);
+
+    if (!converted) {
+        server.send(500, "text/plain", "JPEG conversion failed");
         return;
     }
 
     server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     server.sendHeader("Pragma", "no-cache");
     server.sendHeader("Content-Disposition", "inline");
-    server.setContentLength(fb->len);
+    server.setContentLength(jpgLen);
     server.send(200, "image/jpeg", "");
-    server.sendContent((const char*)fb->buf, fb->len);
-    esp_camera_fb_return(fb);
+    server.sendContent((const char*)jpgBuf, jpgLen);
+    free(jpgBuf);
 }
 
 void handleStream() {
@@ -203,15 +216,19 @@ void handleStream() {
             continue;
         }
 
-        if (fb->format == PIXFORMAT_JPEG) {
+        uint8_t* jpgBuf = nullptr;
+        size_t jpgLen = 0;
+        bool converted = frame2jpg(fb, JPEG_QUALITY, &jpgBuf, &jpgLen);
+        esp_camera_fb_return(fb);
+
+        if (converted) {
             client.print("--frame\r\n");
             client.print("Content-Type: image/jpeg\r\n");
-            client.printf("Content-Length: %u\r\n\r\n", (unsigned int)fb->len);
-            client.write(fb->buf, fb->len);
+            client.printf("Content-Length: %u\r\n\r\n", (unsigned int)jpgLen);
+            client.write(jpgBuf, jpgLen);
             client.print("\r\n");
+            free(jpgBuf);
         }
-
-        esp_camera_fb_return(fb);
         client.flush();
         yield();
     }
@@ -282,6 +299,8 @@ bool connectWiFi() {
     WiFi.mode(WIFI_STA);
 
     WiFi.setSleep(false);
+
+    WiFi.config(CAM_IP, CAM_GATEWAY, CAM_SUBNET);
 
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
